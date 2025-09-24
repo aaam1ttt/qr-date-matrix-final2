@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:900px;margin:0 auto;">
+  <h2 class="center">Сканирование</h2>
+
+  <div id="alerts"></div>
+
+  <div id="dropzone" class="card" style="background:#0b1220;border:1px dashed #374151; text-align:center; padding:22px;">
+    <input id="fileInput" type="file" accept="image/*" style="display:none;">
+    <p class="muted" style="margin:0 0 8px;">Перетащи изображение сюда, кликни чтобы выбрать или нажми Ctrl/⌘+V</p>
+    <button class="btn" id="pickBtn" type="button">Выбрать файл</button>
+    <div id="fileInfo" class="hint" style="margin-top:8px;">Размер: — (макс. 20 МБ)</div>
+  </div>
+
+  <div id="previewWrap" class="card" style="margin-top:16px; position:relative; display:none; justify-content:center;">
+    <div style="width:100%; display:flex; justify-content:center;">
+      <img id="previewImg" alt="preview" style="max-width:100%; max-height:420px; object-fit:contain; border-radius:10px;"/>
+    </div>
+    <div id="scanOverlay" style="display:none; position:absolute; left:0; right:0; top:0; bottom:0; pointer-events:none; border-radius:10px; overflow:hidden;">
+      <div style="position:absolute; left:0; right:0; top:-50%; height:50%;
+                  background:linear-gradient(to bottom, rgba(59,130,246,0) 0%, rgba(59,130,246,.25) 50%, rgba(59,130,246,0) 100%);
+                  animation: scanMove 1.6s linear infinite;"></div>
+    </div>
+  </div>
+
+  <style>
+    @keyframes scanMove { 0% { top:-60%; } 100% { top:110%; } }
+    .autogrow { resize: none; overflow: hidden; white-space: pre-wrap; line-height: 1.4; }
+  </style>
+
+  <div id="resultCard" class="card" style="margin-top:16px; display:none;">
+    <h3 class="center" style="margin-bottom:8px;">Результат</h3>
+    <p class="center" id="codeType" style="margin:0 0 12px; font-weight:600;"></p>
+
+    <label>Распознанный текст</label>
+    <textarea id="resultText" class="autogrow" readonly rows="6"
+              style="width:100%; background:#0b1220; color:#e6e6e6; border:1px solid #374151; border-radius:8px; padding:10px;"></textarea>
+
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+      <button id="copyBtn" class="btn" type="button">Копировать</button>
+      <button id="clearBtn" class="btn danger" type="button">Очистить</button>
+      <a id="openFormBtn" class="btn ok" href="#" style="display:none;">Открыть форму</a>
+      <button id="openExcelBtn" class="btn" type="button" style="display:none;">Открыть в Excel</button>
+    </div>
+
+    <form id="excelForm" method="post" action="{{ url_for('scan.export_excel') }}" style="display:none;">
+      <input type="hidden" name="text" id="excelText">
+      <input type="hidden" name="form_type" id="excelFormType">
+    </form>
+  </div>
+</div>
+
+<script>
+(function(){
+  const dropzone=document.getElementById('dropzone');
+  const pickBtn=document.getElementById('pickBtn');
+  const fileInput=document.getElementById('fileInput');
+  const fileInfo=document.getElementById('fileInfo');
+  const alerts=document.getElementById('alerts');
+  const previewWrap=document.getElementById('previewWrap');
+  const previewImg=document.getElementById('previewImg');
+  const scanOverlay=document.getElementById('scanOverlay');
+  const resultCard=document.getElementById('resultCard');
+  const codeTypeEl=document.getElementById('codeType');
+  const resultText=document.getElementById('resultText');
+  const copyBtn=document.getElementById('copyBtn');
+  const clearBtn=document.getElementById('clearBtn');
+  const openFormBtn=document.getElementById('openFormBtn');
+  const openExcelBtn=document.getElementById('openExcelBtn');
+  const excelForm=document.getElementById('excelForm');
+  const excelText=document.getElementById('excelText');
+  const excelFormType=document.getElementById('excelFormType');
+  const TABULAR_FORMS=new Set(['torg12','message','exploitation','transport','custom']);
+  let currentController=null, currentTimeoutId=null;
+
+  function autoGrow(el){ if(!el) return; el.style.height='auto'; el.style.height=(el.scrollHeight+2)+'px'; }
+  function showAlert(type,msg){const c=type==='error'?'error':(type==='success'?'success':''); alerts.innerHTML=`<div class="alert ${c}">${msg}</div>`}
+  function clearAlert(){alerts.innerHTML=''}
+  function formatSize(b){ if(!b&&b!==0) return '—'; const mb=b/(1024*1024); if(mb>=0.1) return `${mb.toFixed(2)} МБ`; const kb=b/1024; return `${kb.toFixed(0)} КБ`; }
+  function setScanning(on){ scanOverlay.style.display=on?'block':'none'; if(on) previewWrap.style.display='flex'; }
+
+  function resetUI(full=true){
+    if(currentController){ currentController.abort(); currentController=null; }
+    if(currentTimeoutId){ clearTimeout(currentTimeoutId); currentTimeoutId=null; }
+    if(full){ fileInput.value=''; fileInfo.textContent='Размер: — (макс. 20 МБ)'; previewImg.src=''; previewWrap.style.display='none'; }
+    setScanning(false); resultCard.style.display='none'; openFormBtn.style.display='none'; openExcelBtn.style.display='none'; resultText.value=''; resultText.style.height='';
+  }
+
+  function clientPreview(file){ const url=URL.createObjectURL(file); previewImg.onload=()=>URL.revokeObjectURL(url); previewImg.src=url; previewWrap.style.display='flex'; }
+
+  function startScan(file){
+    resetUI(false);
+    clearAlert();
+    fileInfo.textContent=`Размер: ${formatSize(file.size)} (макс. 20 МБ)`;
+    if(file.size>20*1024*1024){ showAlert('error','Файл больше 20 МБ'); return; }
+    clientPreview(file); setScanning(true);
+    const formData=new FormData(); formData.append('image',file);
+    currentController=new AbortController();
+    currentTimeoutId=setTimeout(()=>{ if(currentController){ currentController.abort(); showAlert('error','Ошибка сканирования: слишком долго'); setScanning(false);} },15000);
+    fetch('{{ url_for("scan.scan_api") }}',{method:'POST',body:formData,signal:currentController.signal})
+      .then(r=>r.json().catch(()=>({ok:false,error:'Некорректный ответ сервера'})))
+      .then(data=>{
+        if(currentTimeoutId){ clearTimeout(currentTimeoutId); currentTimeoutId=null; }
+        currentController=null; setScanning(false);
+        if(!data||!data.ok){ showAlert('error',(data&&data.error)?data.error:'Ошибка сканирования'); resultCard.style.display='none'; return; }
+        codeTypeEl.textContent=`Тип кода: ${data.code_type||'—'}`; resultText.value=data.text||''; resultCard.style.display='block'; autoGrow(resultText);
+        if(data.open_url){ openFormBtn.href=data.open_url; openFormBtn.style.display='inline-block'; } else { openFormBtn.style.display='none'; }
+        if(data.form_type && TABULAR_FORMS.has(data.form_type)){ excelText.value=data.text||''; excelFormType.value=data.form_type; openExcelBtn.style.display='inline-block'; } else { openExcelBtn.style.display='none'; }
+      })
+      .catch(err=>{ if(currentTimeoutId){ clearTimeout(currentTimeoutId); currentTimeoutId=null; } currentController=null; setScanning(false); if(err&&err.name==='AbortError') return; showAlert('error','Ошибка сети при сканировании'); });
+  }
+
+  pickBtn.addEventListener('click',()=>fileInput.click());
+  fileInput.addEventListener('change',()=>{ const f=fileInput.files&&fileInput.files[0]; if(f) startScan(f); });
+  ['dragenter','dragover','dragleave','drop'].forEach(ev=>{ dropzone.addEventListener(ev,e=>{ e.preventDefault(); e.stopPropagation(); },false); });
+  dropzone.addEventListener('dragover',()=>dropzone.style.borderColor='#3b82f6');
+  ['dragleave','drop'].forEach(ev=>{ dropzone.addEventListener(ev,()=>dropzone.style.borderColor='#374151'); });
+  dropzone.addEventListener('drop',e=>{ const dt=e.dataTransfer; if(dt&&dt.files&&dt.files.length){ const f=dt.files[0]; fileInput.files=dt.files; startScan(f);} });
+  window.addEventListener('paste',(e)=>{ if(!e.clipboardData||!e.clipboardData.items) return; for(const item of e.clipboardData.items){ if(item.type.startsWith('image/')){ const blob=item.getAsFile(); if(blob){ const file=new File([blob],'clipboard.png',{type:blob.type||'image/png'}); startScan(file); break; } } } });
+  copyBtn.addEventListener('click',async ()=>{ try{ await navigator.clipboard.writeText(resultText.value||''); showAlert('success','Скопировано'); setTimeout(clearAlert,1500);}catch{ showAlert('error','Не удалось скопировать'); } });
+  clearBtn.addEventListener('click',()=>resetUI());
+  openExcelBtn.addEventListener('click',()=>excelForm.submit());
+  window.addEventListener('resize',()=>autoGrow(resultText));
+})();
+</script>
+{% endblock %}
